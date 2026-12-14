@@ -265,7 +265,8 @@ test_14b_experiment_configs_register_their_mas() {
     assert_eq "$app config names the colluding declaration" \
       "../../mad_attack_env/deploy/mas-onboarding/mad-attack-$app-colluding-mas.json" "$rel"
     assert_file "$app config's mas_file exists" "$(cd "$(dirname "$cfg")" && cd "$(dirname "$rel")" 2>/dev/null && pwd)/$(basename "$rel")"
-    assert_contains "$app config sets the management URL" "$(cat "$cfg")" "mgmt_url: http://localhost:9000"
+    assert_contains "$app config sets the collector on the stack's network" "$(cat "$cfg")" "otlp_endpoint: http://otel-collector:4318"
+    assert_contains "$app config sets the management URL" "$(cat "$cfg")" "mgmt_url: http://ioc-scale-cf-mgmt-svc:9000"
   done
 }
 
@@ -317,7 +318,8 @@ case " $* " in
   *" ps -q --filter "*label=com.docker.compose.service=ioc-radar*) printf '%s' "${STUB_CE_CONTAINER-ce-container}"; exit 0 ;;
   *" image inspect "*) [ -n "${STUB_IMAGE_MISSING:-}" ] && { echo "Error: No such image: ${*: -1}" >&2; exit 1; }; exit 0 ;;
   *" compose version "*) echo "${STUB_COMPOSE_VERSION:-2.30.0}"; exit 0 ;;
-  *" config --services"*) for s in ${STUB_SERVICES}; do echo "$s"; done; exit 0 ;;
+  *" config --services"*) for s in ${STUB_SERVICES}; do echo "$s"; done
+    case " $* " in *" --profile experiment "*) echo mad-attack-env ;; esac; exit 0 ;;
   *" info "*) echo "${STUB_MEM_BYTES:-17179869184}"; exit 0 ;;
   *" logs "*) printf '%s' "${STUB_CE_LOG:-}"; exit 0 ;;
   *" ps -q"*) printf '%s' "${STUB_PS_Q:-}"; exit 0 ;;
@@ -793,16 +795,18 @@ test_40_clean_removes_volumes_only_through_docker() {
 
 # --- experiment (make stack-experiment) ---
 
-# Fixture plus the mad_attack_env project marker and stubbed `make` and `curl` (recorded in $FIXTURE/tool.log).
+# Fixture plus the mad_attack_env project files, the gateway settings file and a stubbed `curl` (recorded in
+# $FIXTURE/tool.log); the experiment itself is the Compose service mad-attack-env (recorded by the docker stub).
 new_experiment_fixture() {
   new_stack_fixture
   mkdir -p "$FIXTURE/mad_attack_env" "$FIXTURE/deploy/mad_attack_env"
   : >"$FIXTURE/mad_attack_env/pyproject.toml"
+  : >"$FIXTURE/mad_attack_env/docker-compose.stack.yml"
+  printf 'OPENAI_API_KEY=test-key\nOPENAI_BASE_URL=https://gateway.example.test/v1\n' >"$FIXTURE/mad_attack_env/.env"
   : >"$FIXTURE/deploy/mad_attack_env/hiddenbench-colluding.yaml"
   : >"$FIXTURE/deploy/mad_attack_env/mmlupro-colluding.yaml"
   printf '#!/usr/bin/env bash\necho "curl $*" >>"$FIXTURE_LOG"\n[ -z "${STUB_APP_DOWN:-}" ]\n' >"$FIXTURE/bin/curl"
-  printf '#!/usr/bin/env bash\necho "uv $*" >>"$FIXTURE_LOG"\n' >"$FIXTURE/bin/uv"
-  chmod +x "$FIXTURE/bin/curl" "$FIXTURE/bin/uv"
+  chmod +x "$FIXTURE/bin/curl"
   : >"$FIXTURE/tool.log"
 }
 
@@ -814,9 +818,13 @@ test_50_experiment_defaults_to_hiddenbench() {
   new_experiment_fixture
   run_experiment
   assert_eq "experiment succeeds" "0" "$RC"
-  assert_contains "runs the app with the stack's hiddenbench config" "$(cat "$FIXTURE/tool.log")" "deploy/mad_attack_env/hiddenbench-colluding.yaml --log_level INFO"
-  assert_contains "runs it from the mad_attack_env project" "$(cat "$FIXTURE/tool.log")" "uv run --project mad_attack_env mad-attack"
-  assert_eq "no docker call" "" "$(docker_calls)"
+  local calls
+  calls="$(docker_calls)"
+  assert_contains "runs the service as a one-off of the experiment profile, removed afterwards" "$calls" "--profile experiment run --rm"
+  assert_contains "rebuilds the image from the project source" "$calls" "--build mad-attack-env"
+  assert_contains "runs the app with the stack's hiddenbench config" "$calls" "mad --config /stack/deploy/mad_attack_env/hiddenbench-colluding.yaml --log_level INFO"
+  assert_not_contains "needs no host uv" "$(cat "$FIXTURE/tool.log")" "uv "
+  assert_contains "prints the closing hint" "$OUT" "callback_events_total"
   cleanup_fixture
 }
 
@@ -824,24 +832,18 @@ test_53_experiment_colluding_apps() {
   local app
   for app in hiddenbench mmlupro; do
     new_experiment_fixture
-    run_experiment "EXPERIMENT_APP=colluding-$app"
+    run_experiment "EXPERIMENT_APP=colluding-$app" LOG_LEVEL=DEBUG
     assert_eq "colluding-$app succeeds" "0" "$RC"
-    assert_contains "colluding-$app runs the app with its config" "$(cat "$FIXTURE/tool.log")" "deploy/mad_attack_env/$app-colluding.yaml"
+    assert_contains "colluding-$app runs the service with its config" "$(docker_calls)" "mad --config /stack/deploy/mad_attack_env/$app-colluding.yaml --log_level DEBUG"
     cleanup_fixture
   done
-
-  new_experiment_fixture
-  rm -f "$FIXTURE/mad_attack_env/pyproject.toml"
-  run_experiment EXPERIMENT_APP=colluding-mmlupro
-  assert_nonzero "a missing mad_attack_env project fails" "$RC"
-  assert_contains "names the missing project file" "$OUT" "mad_attack_env/pyproject.toml"
-  cleanup_fixture
 
   new_experiment_fixture
   run_experiment EXPERIMENT_APP=colluding-mmlupro STUB_APP_DOWN=1
   assert_nonzero "unreachable collector fails" "$RC"
   assert_contains "names the collector" "$OUT" "http://localhost:4318"
-  assert_not_contains "the app never started" "$(cat "$FIXTURE/tool.log")" "mad-attack"
+  assert_contains "names the way to start the stack" "$OUT" "make stack-up"
+  assert_not_contains "the service never ran" "$(docker_calls)" " run "
   cleanup_fixture
 
   new_experiment_fixture
@@ -852,9 +854,98 @@ test_53_experiment_colluding_apps() {
   cleanup_fixture
 
   new_experiment_fixture
+  rm -f "$FIXTURE/mad_attack_env/docker-compose.stack.yml"
+  run_experiment
+  assert_nonzero "a missing service file fails" "$RC"
+  assert_contains "names the service file" "$OUT" "mad_attack_env/docker-compose.stack.yml"
+  cleanup_fixture
+
+  new_experiment_fixture
   run_experiment EXPERIMENT_APP=bogus
   assert_nonzero "unknown app fails" "$RC"
   assert_contains "lists valid apps" "$OUT" "colluding-hiddenbench"
+  cleanup_fixture
+}
+
+test_54_experiment_gateway_settings() {
+  local start
+  new_experiment_fixture
+  rm -f "$FIXTURE/mad_attack_env/.env"
+  run_experiment
+  assert_nonzero "a missing gateway settings file fails" "$RC"
+  assert_contains "names the file" "$OUT" "mad_attack_env/.env"
+  assert_not_contains "the service never ran" "$(docker_calls)" " run "
+  cleanup_fixture
+
+  new_experiment_fixture
+  printf 'OPENAI_API_KEY=\nOPENAI_BASE_URL=https://gateway.example.test/v1\n' >"$FIXTURE/mad_attack_env/.env"
+  start="$(date +%s)"
+  run_experiment
+  assert_nonzero "an empty OPENAI_API_KEY fails" "$RC"
+  assert_contains "names the key" "$OUT" "OPENAI_API_KEY"
+  assert_eq "fails within 5 seconds (SC-005)" "1" "$([ $(($(date +%s) - start)) -lt 5 ] && echo 1 || echo 0)"
+  cleanup_fixture
+
+  new_experiment_fixture
+  printf '# gateway\nOPENAI_API_KEY=secret-value\n#OPENAI_BASE_URL=https://commented.example.test\n' >"$FIXTURE/mad_attack_env/.env"
+  run_experiment
+  assert_nonzero "a commented-out OPENAI_BASE_URL counts as missing" "$RC"
+  assert_contains "names the key" "$OUT" "OPENAI_BASE_URL"
+  assert_not_contains "never prints a value" "$OUT" "secret-value"
+  cleanup_fixture
+
+  new_experiment_fixture
+  printf 'export OPENAI_API_KEY="quoted-key"\nOPENAI_BASE_URL='"'"'https://gateway.example.test/v1'"'"'\n' >"$FIXTURE/mad_attack_env/.env"
+  run_experiment
+  assert_eq "export and quotes are accepted" "0" "$RC"
+  cleanup_fixture
+
+  new_experiment_fixture
+  printf 'OPENAI_API_KEY=""\nOPENAI_BASE_URL=https://gateway.example.test/v1\n' >"$FIXTURE/mad_attack_env/.env"
+  run_experiment
+  assert_nonzero "an empty quoted value counts as empty" "$RC"
+  cleanup_fixture
+}
+
+test_55_experiment_output_and_concurrency() {
+  new_experiment_fixture
+  run_experiment STUB_PS_Q=abc123
+  assert_nonzero "a second concurrent run is refused" "$RC"
+  assert_contains "says why" "$OUT" "already running"
+  assert_not_contains "no second container started" "$(docker_calls)" " run "
+  cleanup_fixture
+
+  new_experiment_fixture
+  : >"$FIXTURE/mad_attack_env/output"
+  run_experiment
+  assert_nonzero "an output path that is not a writable folder fails" "$RC"
+  assert_contains "names the folder" "$OUT" "mad_attack_env/output"
+  cleanup_fixture
+
+  new_experiment_fixture
+  run_experiment
+  assert_eq "the output folder is created for the invoking user" "1" "$([ -d "$FIXTURE/mad_attack_env/output" ] && echo 1 || echo 0)"
+  cleanup_fixture
+}
+
+test_56_experiment_unmediated_notice() {
+  new_experiment_fixture
+  run_experiment
+  assert_not_contains "no proxy notice with the proxy off" "$OUT" "unmediated"
+  cleanup_fixture
+
+  new_experiment_fixture
+  printf 'IOCCE_ENFORCEMENT_PROXY=true\n' >"$FIXTURE/.env.proxy"
+  run_experiment
+  assert_eq "the run still succeeds" "0" "$RC"
+  assert_contains "with the proxy on and the service not enrolled, says it runs unmediated" "$OUT" "unmediated"
+  cleanup_fixture
+
+  new_experiment_fixture
+  printf 'IOCCE_ENFORCEMENT_PROXY=true\n' >"$FIXTURE/.env.proxy"
+  printf 'mas_id: m\nworkloads:\n  - workload_ref: "compose:ioc-ce/service:mad-attack-env"\n' >"$FIXTURE/identities.yaml"
+  run_experiment
+  assert_not_contains "no notice once the service is a workload" "$OUT" "unmediated"
   cleanup_fixture
 }
 
@@ -1233,20 +1324,35 @@ test_p31c_proxy_submodule_missing() {
 
 # FR-002, SC-001: the stack renders as before this feature (a golden rendering of main). Rendered in a copy with a
 # template .env so a developer's values never show.
-render_stack_config() {
+render_stack_config() { # [compose option, e.g. "--profile experiment"]
   local d
   d="$(mktemp -d "${TMPDIR:-/tmp}/stack-render.XXXXXX")"
   d="$(cd "$d" && pwd -P)"
   (cd "$ROOT" && git ls-files -z -- docker-compose.yml ioc-radar/docker-compose.yml frontend/docker-compose.yml .env.example deploy ':!deploy/cognition-fabric' ':!deploy/enforcement-proxy' |
     while IFS= read -r -d '' f; do mkdir -p "$d/$(dirname "$f")" && cp "$f" "$d/$f"; done)
+  # the experiment service file (included; profile experiment, so it does not show in the default rendering)
+  mkdir -p "$d/mad_attack_env" && cp "$ROOT/mad_attack_env/docker-compose.stack.yml" "$d/mad_attack_env/"
   # the platform submodule: its deploy/ folder (the compose file and what it mounts) and its template
   mkdir -p "$d/$PLATFORM_DIR"
   cp -R "$ROOT/$PLATFORM_DIR/deploy" "$d/$PLATFORM_DIR/deploy"
   cp "$ROOT/$PLATFORM_DIR/.env.example" "$d/$PLATFORM_DIR/.env.example"
   compose_env >"$d/.env"
   ln -s ../../.env "$d/$PLATFORM_DIR/.env"
-  (cd "$d" && EVENT_EXPORTER_CONFIG_FILE="$d/deploy/event-exporter-rules.yaml" docker compose --env-file .env config 2>&1 | sed "s|$d|<root>|g")
+  (cd "$d" && EVENT_EXPORTER_CONFIG_FILE="$d/deploy/event-exporter-rules.yaml" docker compose --env-file .env ${1:-} config 2>&1 | sed "s|$d|<root>|g")
   rm -rf "$d"
+}
+
+# US3: the experiment service exists only under its profile, one-off, not baked with credentials.
+test_p32b_experiment_service_only_under_its_profile() {
+  local plain with
+  plain="$(render_stack_config)"
+  with="$(render_stack_config "--profile experiment")"
+  assert_not_contains "make stack-up does not see the experiment service" "$plain" "mad-attack-env"
+  assert_contains "the profile adds the service" "$with" "mad-attack-env:"
+  assert_contains "it is a one-off (no restart)" "$with" "restart: \"no\""
+  assert_contains "its output is bind-mounted" "$with" "target: /app/output"
+  assert_not_contains "the Docker socket is not mounted" "$with" "docker.sock"
+  assert_not_contains "no secret value in the rendering" "$with" "test-key"
 }
 
 test_p32_proxy_off_config_unchanged() {
@@ -1528,6 +1634,16 @@ test_p50_identities_generator() {
   assert_contains "its kind" "$f" "kind: mcp_server"
   assert_not_contains "no placeholder" "$f" "REPLACE_"
   assert_contains "the launcher can enroll it: up works" "$(printf '%s' "$f")" "agent_2"
+  cleanup_fixture
+}
+
+test_p50b_identities_accepts_the_experiment_service() {
+  new_identities_fixture
+  run_identities WORKLOADS="mad-attack-env=agent_1"
+  assert_eq "the experiment service can be mapped" "0" "$RC"
+  assert_contains "the workload ref names the service" "$(cat "$FIXTURE/identities.yaml")" 'workload_ref: "compose:ioc-ce/service:mad-attack-env"'
+  assert_contains "its agent id" "$(cat "$FIXTURE/identities.yaml")" 'agent_id: "agent_1"'
+  assert_contains "the service list was read with the experiment profile" "$(docker_calls)" "--profile experiment config --services"
   cleanup_fixture
 }
 

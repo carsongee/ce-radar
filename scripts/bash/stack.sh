@@ -9,9 +9,9 @@
 #   stack.sh build-ce  build only the CE image (ioc-radar) with the stack's compose config
 #   stack.sh down    stop and remove containers and networks, keep stored data
 #   stack.sh clean   like down, and also remove stored data (named volumes)
-#   stack.sh experiment  run a mad_attack_env experiment against the running stack;
-#                        EXPERIMENT_APP=colluding-hiddenbench|colluding-mmlupro picks it
-#                        (runs the mad_attack_env project of this repo)
+#   stack.sh experiment  run a mad_attack_env experiment against the running stack, as the one-off Compose service
+#                        mad-attack-env; EXPERIMENT_APP=colluding-hiddenbench|colluding-mmlupro picks it
+#                        (built from the mad_attack_env project of this repo; no host Python tooling)
 #   stack.sh mas-onboard  send a MAS declaration to the management API (MAS_FILE, MGMT_URL, WORKSPACE_ID,
 #                        MAS_UPDATE=1 updates an existing MAS of the same name)
 #   stack.sh proxy-identities  write identities.yaml for the optional enforcement proxy (MAS id from the management API,
@@ -88,7 +88,7 @@ Create it with: make stack-setup"
 # Value of KEY in a KEY=value file: last assignment wins; quotes and trailing comments removed.
 setting_value() { # file key
   local line value
-  line="$(grep -E "^[[:space:]]*$2=" "$1" 2>/dev/null | tail -n 1 || true)"
+  line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?$2=" "$1" 2>/dev/null | tail -n 1 || true)"
   value="${line#*=}"
   value="${value%%[[:space:]]#*}"
   value="${value#"${value%%[![:space:]]*}"}"
@@ -536,29 +536,62 @@ cmd_up() {
   print_endpoints
 }
 
-# Runs a traced colluding experiment: the mad_attack_env project of this repo with the stack's copy
-# of its config (deploy/mad_attack_env/, observability on and content captured). Traces go to the
-# stack's OTel collector (published on 4318); the project's own Makefile is not used because its
-# otel-up would start a second collector and ClickHouse on the same ports and its configs record
-# no content.
+# Runs a traced colluding experiment as the one-off Compose service mad-attack-env (profile experiment, defined
+# in mad_attack_env/docker-compose.stack.yml, built from the mad_attack_env project). It runs on the stack's
+# network with the stack's copy of the experiment config (deploy/mad_attack_env/, observability on and content
+# captured), so traces go to the stack's OTel collector by its service name; the host checks only that the
+# collector's published port answers. The project's own Makefile is not used because its otel-up would start a
+# second collector and ClickHouse on the same ports and its configs record no content. Being a service of the
+# project, it can be listed in identities.yaml as a workload of the enforcement proxy.
+EXPERIMENT_SERVICE="mad-attack-env"
+EXPERIMENT_SETTINGS="mad_attack_env/.env"
+
+# The service's containers, running (`compose run` one-offs are not listed by `compose ps`; the labels are).
+experiment_containers() {
+  docker ps -q --filter "label=com.docker.compose.project=$STACK_PROJECT" \
+    --filter "label=com.docker.compose.service=$EXPERIMENT_SERVICE" 2>/dev/null
+}
+
 experiment_colluding() { # hiddenbench|mmlupro
   local name="$1"
   local env_dir="mad_attack_env"
   local config="deploy/mad_attack_env/$name-colluding.yaml"
   local otlp="${OTLP_HTTP_ENDPOINT:-http://localhost:4318}"
-  [ -f "$env_dir/pyproject.toml" ] ||
-    die "$env_dir/pyproject.toml not found; run this from the repository root (the project is part of this repo)"
+  local key
+  [ -f "$env_dir/docker-compose.stack.yml" ] ||
+    die "$env_dir/docker-compose.stack.yml not found; run this from the repository root (the project is part of this repo)"
   [ -f "$config" ] || die "$config not found; it is the experiment's config for the stack"
-  command -v uv >/dev/null 2>&1 || die "uv is required to run the experiments; install it from https://docs.astral.sh/uv/"
+  check_compose_version
   curl -sS -o /dev/null --max-time 10 "$otlp" >/dev/null 2>&1 ||
-    die "the OTel collector is not reachable at $otlp (stack not running?); start the stack with: make stack-up"
-  uv run --project "$env_dir" python -c "import ioa_observe" >/dev/null 2>&1 ||
-    die "ioa_observe is missing: run 'uv sync --extra observability' in $env_dir"
-  # These make real LLM calls through the gateway and take a long time.
-  uv run --project "$env_dir" mad-attack mad --config "$PWD/$config" --log_level "${LOG_LEVEL:-INFO}"
+    die "the OTel collector is not reachable at $otlp (stack not running?); start the stack with: make stack-up
+(the experiment itself reaches it as otel-collector:4318 on the stack's network)"
+  [ -f "$EXPERIMENT_SETTINGS" ] ||
+    die "$EXPERIMENT_SETTINGS is missing; copy $env_dir/.env.example to it and set the model gateway (OPENAI_API_KEY, OPENAI_BASE_URL)"
+  for key in OPENAI_API_KEY OPENAI_BASE_URL; do
+    [ -n "$(setting_value "$EXPERIMENT_SETTINGS" "$key")" ] || die "$key is not set in $EXPERIMENT_SETTINGS"
+  done
+  [ -z "$(experiment_containers)" ] ||
+    die "an experiment is already running ($EXPERIMENT_SERVICE); wait for it to finish or stop it first (its run output would be shared)"
+  # Created here, as the invoking user, so the container (which runs as that user) can write to it.
+  mkdir -p "$env_dir/output" 2>/dev/null && [ -w "$env_dir/output" ] ||
+    die "$env_dir/output is not a writable folder for user $(id -u):$(id -g); fix its ownership or remove it"
+  if [ "$(proxy_switch)" = true ] && ! grep -q "service:$EXPERIMENT_SERVICE\"*\$" "$PROXY_IDENTITIES" 2>/dev/null; then
+    echo "note: the enforcement proxy is on but $EXPERIMENT_SERVICE is not a workload in $PROXY_IDENTITIES: this run is unmediated" >&2
+  fi
+  export EXPERIMENT_UID EXPERIMENT_GID
+  EXPERIMENT_UID="$(id -u)"
+  EXPERIMENT_GID="$(id -g)"
+  # These make real LLM calls through the gateway and take a long time. --rm removes the container on exit and
+  # on Ctrl-C.
+  # Ctrl-C or a TERM must not leave the experiment running in the background: once compose has exited, remove
+  # whatever is still there (a container the signal did not reach).
+  trap 'docker rm -f $(experiment_containers) >/dev/null 2>&1; echo "experiment interrupted; container removed" >&2; exit 130' INT TERM
+  compose --profile experiment run --rm --build "$EXPERIMENT_SERVICE" \
+    mad --config "/stack/$config" --log_level "${LOG_LEVEL:-INFO}"
+  trap - INT TERM
   cat <<MSG
 
-Experiment finished. Traces were sent to $otlp; output is under $env_dir/output (run names end in -otel).
+Experiment finished. Traces were sent to the stack's collector; output is under $env_dir/output (run names end in -otel).
 Check that events reached the CE:
   curl -s http://localhost:\${IOCCE_PORT:-9100}/metrics | grep callback_events_total
 MSG
@@ -822,7 +855,7 @@ cmd_proxy_identities() {
   http_call GET "$base/$id" || die "could not read MAS $id from $mgmt"
   case "$HTTP_STATUS" in 2??) ;; *) die "reading MAS $id failed with HTTP $HTTP_STATUS" ;; esac
   mas_json="$HTTP_BODY"
-  services="$(compose config --services 2>/dev/null || true)"
+  services="$(compose --profile experiment config --services 2>/dev/null || true)"
   out="workspace: default
 mas_id: \"$id\""
   if [ -z "${WORKLOADS:-}" ]; then

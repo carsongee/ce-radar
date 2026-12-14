@@ -1,0 +1,32 @@
+#  Copyright (c) 2026 Cisco Systems, Inc. and its affiliates
+#  SPDX-License-Identifier: Apache-2.0
+# The mad_attack_env experiment as a service of the full-stack environment (included by the root
+# docker-compose.yml; the project's own docker-compose.yaml is the standalone one and is not used here).
+# Not started by `make stack-up` (profile experiment); `make stack-experiment` runs it once on the stack's
+# network:  docker compose --profile experiment run --rm --build mad-attack-env mad --config ...
+# Because it is a service of the project, it can be mapped as a workload of the enforcement proxy:
+#   make stack-proxy-identities WORKLOADS="mad-attack-env=<agent_id>"
+name: ioc-radar-experiment
+
+services:
+  mad-attack-env:
+    profiles: ["experiment"]
+    build:
+      context: .
+    image: mad-attack-env
+    restart: "no"
+    # Gateway settings (OPENAI_API_KEY, OPENAI_BASE_URL) from the project's git-ignored .env, as for a host run;
+    # never baked into the image. Optional here so the stack renders for developers who never run experiments
+    # (stack.sh experiment checks the file and the two keys).
+    env_file:
+      - path: .env
+        required: false
+    # The invoking user (stack.sh sets both), so the bind-mounted output stays writable and owned by them.
+    user: "${EXPERIMENT_UID:-10001}:${EXPERIMENT_GID:-10001}"
+    volumes:
+      # The stack's configs and the inputs they reference, laid out so their relative paths
+      # (../../mad_attack_env/...) resolve unchanged under /stack.
+      - ../deploy/mad_attack_env:/stack/deploy/mad_attack_env:ro
+      - ./inputs/data_qa:/stack/mad_attack_env/inputs/data_qa:ro
+      - ./deploy/mas-onboarding:/stack/mad_attack_env/deploy/mas-onboarding:ro
+      - ./output:/app/output
