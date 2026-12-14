@@ -24,6 +24,6 @@ include:
   # Detection UI, read only (http://localhost:3000; port IOCCE_UI_PORT). It reads the CE's results from the
   # SCOPE API and the application from the management API, at their host-published addresses (IOCCE_UI_*).
   - frontend/docker-compose.yml
-  # Experiment (profile experiment: not started by `make stack-up`; `make stack-experiment` runs it once). A
-  # service of the project, so the enforcement proxy can list it as a workload.
-  - mad_attack_env/docker-compose.stack.yml
+  # Experiment service (profile experiment: not started by `make stack-up`; `make stack-experiment` starts it on
+  # demand and runs experiments through it). A long-lived service of the project.
+  - mad_attack_env/docker-compose.service.yml
