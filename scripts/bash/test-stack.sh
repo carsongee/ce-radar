@@ -338,6 +338,17 @@ fill_settings() {
     -e "s|^NEXTAUTH_SECRET=.*|NEXTAUTH_SECRET=${6-test-secret}|" "$1" >"$2"
 }
 
+write_curl_stub() {
+  cat >"$FIXTURE/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+echo "curl $*" >>"${STUB_LOG%/*}/curl.log"
+cat >>"${STUB_LOG%/*}/curl.stdin"
+[ -z "${STUB_MODEL_DOWN:-}" ] || exit 7
+printf '%s' "${STUB_MODEL_STATUS:-200}"
+STUB
+  chmod +x "$FIXTURE/bin/curl"
+}
+
 # A complete, valid layout: scripts, template file, the platform submodule (compose file marker, its template,
 # the .env link), filled settings file.
 new_stack_fixture() {
@@ -350,6 +361,7 @@ new_stack_fixture() {
   : >"$FIXTURE/$PLATFORM_COMPOSE_REL"
   ln -s ../../.env "$FIXTURE/$PLATFORM_DIR/.env"
   write_docker_stub
+  write_curl_stub
   : >"$FIXTURE/docker.log"
 }
 
@@ -742,6 +754,47 @@ test_34_up_blank_credentials() {
   assert_not_contains "a filled value is not reported" "$OUT" ".env: NEXTAUTH_SECRET"
   assert_not_contains "values are never printed" "$OUT" "your-api-key-here"
   assert_eq "no docker call before credentials are checked" "" "$(docker_calls)"
+  cleanup_fixture
+}
+
+test_34b_up_tries_the_model_endpoint() {
+  new_stack_fixture
+  run_stack up
+  assert_contains "the probe goes to the OpenAI default when OPENAI_BASE_URL is unset" "$(cat "$FIXTURE/curl.log")" "https://api.openai.com/v1/chat/completions"
+  assert_not_contains "the key is not a command-line argument" "$(cat "$FIXTURE/curl.log")" "test-key"
+  assert_contains "the key goes in on stdin" "$(cat "$FIXTURE/curl.stdin")" "Bearer test-key"
+  cleanup_fixture
+  new_stack_fixture
+  printf 'OPENAI_BASE_URL=https://gateway.example.test/v1/\n' >>"$FIXTURE/.env"
+  run_stack up
+  assert_contains "OPENAI_BASE_URL is used, without a doubled slash" "$(cat "$FIXTURE/curl.log")" "https://gateway.example.test/v1/chat/completions"
+  cleanup_fixture
+}
+
+test_34c_up_fails_on_a_bad_model_endpoint() {
+  new_stack_fixture
+  run_stack up STUB_MODEL_STATUS=401
+  assert_nonzero "up fails when the key is rejected" "$RC"
+  assert_contains "says the key was rejected" "$OUT" "rejected OPENAI_API_KEY (HTTP 401)"
+  assert_not_contains "never prints the key" "$OUT" "test-key"
+  assert_not_contains "starts no container" "$(docker_calls)" "up"
+  run_stack up STUB_MODEL_STATUS=404
+  assert_nonzero "up fails on a 404" "$RC"
+  assert_contains "points at the base URL and the model" "$OUT" "check OPENAI_BASE_URL"
+  run_stack up STUB_MODEL_STATUS=500
+  assert_nonzero "up fails on any other status" "$RC"
+  assert_contains "names the status" "$OUT" "HTTP 500"
+  run_stack up STUB_MODEL_DOWN=1
+  assert_nonzero "up fails when the endpoint is unreachable" "$RC"
+  assert_contains "says it is unreachable" "$OUT" "unreachable"
+  cleanup_fixture
+}
+
+test_34d_model_check_can_be_skipped() {
+  new_stack_fixture
+  run_stack up STUB_MODEL_DOWN=1 STACK_SKIP_MODEL_CHECK=1
+  assert_not_contains "no probe, so no model-endpoint failure" "$OUT" "model endpoint"
+  assert_eq "curl was not called" "no" "$([ -e "$FIXTURE/curl.log" ] && echo yes || echo no)"
   cleanup_fixture
 }
 
