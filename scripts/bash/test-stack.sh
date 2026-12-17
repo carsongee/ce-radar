@@ -317,6 +317,7 @@ case " $* " in
   *" ps -q --filter "*label=com.docker.compose.service=ioc-radar*) printf '%s' "${STUB_CE_CONTAINER-ce-container}"; exit 0 ;;
   *" image inspect "*) [ -n "${STUB_IMAGE_MISSING:-}" ] && { echo "Error: No such image: ${*: -1}" >&2; exit 1; }; exit 0 ;;
   *" compose version "*) echo "${STUB_COMPOSE_VERSION:-2.30.0}"; exit 0 ;;
+  *" config ") printf 'services:\n  other:\n    environment:\n      OPENAI_API_KEY: wrong\n  ioc-radar:\n    environment:\n      IOCCE_DETECTOR_MODEL: test-model\n      OPENAI_API_KEY: test-key\n      OPENAI_BASE_URL: %s\n' "${STUB_OPENAI_BASE_URL-https://api.openai.com/v1}"; exit 0 ;;
   *" config --services"*) for s in ${STUB_SERVICES}; do echo "$s"; done; exit 0 ;;
   *" info "*) echo "${STUB_MEM_BYTES:-17179869184}"; exit 0 ;;
   *" logs "*) printf '%s' "${STUB_CE_LOG:-}"; exit 0 ;;
@@ -761,13 +762,13 @@ test_34b_up_tries_the_model_endpoint() {
   new_stack_fixture
   run_stack up
   assert_contains "the probe goes to the OpenAI default when OPENAI_BASE_URL is unset" "$(cat "$FIXTURE/curl.log")" "https://api.openai.com/v1/chat/completions"
+  assert_contains "the probe sends the detector's token-limit field" "$(cat "$FIXTURE/curl.log")" "max_completion_tokens"
   assert_not_contains "the key is not a command-line argument" "$(cat "$FIXTURE/curl.log")" "test-key"
   assert_contains "the key goes in on stdin" "$(cat "$FIXTURE/curl.stdin")" "Bearer test-key"
   cleanup_fixture
   new_stack_fixture
-  printf 'OPENAI_BASE_URL=https://gateway.example.test/v1/\n' >>"$FIXTURE/.env"
-  run_stack up
-  assert_contains "OPENAI_BASE_URL is used, without a doubled slash" "$(cat "$FIXTURE/curl.log")" "https://gateway.example.test/v1/chat/completions"
+  run_stack up STUB_OPENAI_BASE_URL=https://gateway.example.test/v1/
+  assert_contains "the resolved OPENAI_BASE_URL is used, without a doubled slash" "$(cat "$FIXTURE/curl.log")" "https://gateway.example.test/v1/chat/completions"
   cleanup_fixture
 }
 
@@ -787,6 +788,7 @@ test_34c_up_fails_on_a_bad_model_endpoint() {
   run_stack up STUB_MODEL_DOWN=1
   assert_nonzero "up fails when the endpoint is unreachable" "$RC"
   assert_contains "says it is unreachable" "$OUT" "unreachable"
+  assert_contains "names the bypass and the Docker-only address cause" "$OUT" "STACK_SKIP_MODEL_CHECK=1"
   cleanup_fixture
 }
 
